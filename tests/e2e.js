@@ -1,0 +1,266 @@
+// End-to-end test of the V4 onboarding. node e2e.js <page.html> <shotsDir>
+const http = require('http'), fs = require('fs'), path = require('path');
+const puppeteer = require('puppeteer-core');
+const [PAGE, SHOTS] = process.argv.slice(2);
+fs.mkdirSync(SHOTS, { recursive: true });
+const EDGE = process.env.BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const html = fs.readFileSync(PAGE);
+
+let results = [], failures = 0;
+const ok = (cond, msg) => { results.push((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) failures++; };
+
+// ---- local server: page + mock endpoints ----
+const log = { lead: [], callback: [], lookup: 0 };
+let leadFailNext = false, callbackFailNext = false;
+const server = http.createServer((req, res) => {
+  let body = '';
+  req.on('data', c => body += c);
+  req.on('end', () => {
+    const u = req.url;
+    if (u.startsWith('/api/lead')) {
+      log.lead.push({ body: JSON.parse(body), key: req.headers['idempotency-key'] });
+      if (leadFailNext) { leadFailNext = false; res.writeHead(500); return res.end('fail'); }
+      res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"leadId":"L-123"}');
+    }
+    if (u.startsWith('/api/callback')) {
+      log.callback.push(JSON.parse(body));
+      if (callbackFailNext) { callbackFailNext = false; res.writeHead(503); return res.end(); }
+      res.writeHead(200); return res.end();
+    }
+    if (u.startsWith('/api/booking')) {
+      log.lookup++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end('{"start_time":"2026-12-18T00:30:00Z","timezone":"Australia/Melbourne"}');
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }); res.end(html);
+  });
+});
+
+// fake Calendly booking page served at https://calendly.com/doma-test/setup
+const FAKE_CAL = `<!doctype html><body style="font-family:sans-serif;padding:30px">
+<h3>DOMA Complimentary Portal Setup</h3><p id="q"></p><button id="book">Confirm 11:30am Fri 18 Dec</button>
+<script>
+document.getElementById('q').textContent=location.search;window.__prefill=null;addEventListener('message',e=>{if(e.data&&e.data.event==='calendly.prefill')window.__prefill=e.data.payload;});
+parent.postMessage({event:'calendly.event_type_viewed',payload:{}},'*');
+document.getElementById('book').onclick=()=>parent.postMessage({event:'calendly.event_scheduled',payload:{event:{uri:'https://api.calendly.com/scheduled_events/EV1'},invitee:{uri:'https://api.calendly.com/scheduled_events/EV1/invitees/IN1'}}},'*');
+</script></body>`;
+
+async function newPage(browser, w, hgt, config) {
+  const ctx = await browser.createBrowserContext();
+  const p = await ctx.newPage();
+  await p.setViewport({ width: w, height: hgt, deviceScaleFactor: 1, isMobile: w < 600, hasTouch: w < 600 });
+  p.errors = [];
+  p.on('pageerror', e => p.errors.push(e.message));
+  p.on('console', m => { if (m.type() === 'error' && !/status of (500|503)/.test(m.text())) p.errors.push(m.text()); });
+  if (config) await p.evaluateOnNewDocument(c => { window.DOMA_CONFIG = c; }, config);
+  await p.setRequestInterception(true);
+  p.on('request', r => {
+    const u = r.url();
+    if (u.startsWith('https://calendly.com/doma-test/')) return r.respond({ status: 200, contentType: 'text/html', body: FAKE_CAL });
+    r.continue();
+  });
+  return p;
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function fill(p, vals) {
+  for (const [sel, v] of Object.entries(vals)) {
+    if (sel === '#obCrm') { await p.select(sel, v); continue; }
+    await p.$eval(sel, el => { el.value = ''; });
+    if (v) await p.type(sel, v);
+  }
+}
+const vis = (p, sel) => p.$eval(sel, el => !el.hidden && el.offsetParent !== null).catch(() => false);
+const txt = (p, sel) => p.$eval(sel, el => el.textContent.trim()).catch(() => '');
+const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event));
+
+(async () => {
+  await new Promise(r => server.listen(0, r));
+  const BASE = 'http://localhost:' + server.address().port + '/';
+  const browser = await puppeteer.launch({ executablePath: EDGE, headless: true, args: ['--no-first-run'] });
+
+  /* ===== 1. PREVIEW MODE (nothing configured), desktop ===== */
+  {
+    const p = await newPage(browser, 1440, 900);
+    await p.goto(BASE, { waitUntil: 'load' });
+    const ctas = await p.$$eval('.signup', b => b.map(x => x.dataset.cta + ':' + x.textContent.trim()));
+    ok(ctas.length === 6, 'six CTAs found: ' + ctas.join(' | '));
+    ok(ctas.every(c => /Get My Free Portal/.test(c)), 'every CTA reads Get My Free Portal');
+    ok(!(await p.$('#signupDialog')), 'old signup dialog removed');
+    ok((await p.$$eval('img', i => i.filter(x => x.src.startsWith('data:image/jpeg')).length)) >= 3, 'screenshots still embedded');
+
+    // every CTA opens the same dialog
+    for (const where of ['nav', 'hero', 'geevee', 'setup', 'final']) {
+      await p.$eval(`.signup[data-cta="${where}"]`, b => b.scrollIntoView({ block: 'center' }));
+      await p.click(`.signup[data-cta="${where}"]`);
+      await sleep(150);
+      const open = await p.$eval('#onboard', d => d.open);
+      ok(open, `CTA "${where}" opens onboarding`);
+      await p.keyboard.press('Escape'); await sleep(100);
+    }
+    let ev = await events(p);
+    ok(ev.filter(e => e === 'doma_cta_click').length === 5 && ev.filter(e => e === 'doma_onboarding_start').length === 5, 'cta_click and onboarding_start tracked per open');
+    ok(ev.filter(e => e === 'doma_onboarding_abandoned').length === 5, 'abandonment tracked on close');
+
+    await p.evaluate(() => window.scrollTo(0, 0));
+    await p.click('.signup[data-cta="hero"]'); await sleep(400);
+    ok(await vis(p, '#obPreview'), 'step 1 shows preview banner: ' + await txt(p, '#obPreview'));
+    await p.screenshot({ path: SHOTS + '/d1-step1.png' });
+
+    // validation
+    await p.click('#obContinue'); await sleep(100);
+    const errs = await p.$$eval('.err', e => e.filter(x => x.textContent).map(x => x.textContent));
+    ok(errs.length === 5, 'empty submit shows 5 errors');
+    ok(await p.evaluate(() => document.activeElement.id) === 'obName', 'focus moves to first invalid field');
+    await p.screenshot({ path: SHOTS + '/d2-errors.png' });
+    await fill(p, { '#obName': 'Jordan Test', '#obAgency': 'Example Realty', '#obEmail': 'jordan@bad', '#obMobile': '1234', '#obCrm': 'Other' });
+    await p.click('#obContinue'); await sleep(100);
+    ok(await txt(p, '#obEmailErr') !== '' && await txt(p, '#obMobileErr') !== '', 'bad email and mobile rejected');
+    ok(await vis(p, '#obOther'), '"Other" shows the CRM name field');
+    await fill(p, { '#obEmail': 'jordan@example.com', '#obMobile': '0412 345 678', '#obOther': 'MyDesk' });
+    await p.click('#obContinue'); await sleep(500);
+    ok(await vis(p, '#obStep2'), 'preview: continues to step 2 without sending');
+    ok(/Sign-ups, the booking calendar and callback requests aren't connected/.test(await txt(p, '#obPreview')), 'step 2 preview banner lists what is not connected');
+    ok(await vis(p, '.ob-calph'), 'calendar placeholder shown');
+    ok(/Jordan Test/.test(await txt(p, '#obWhoName')), 'step 2 shows entered name');
+    await p.screenshot({ path: SHOTS + '/d3-step2-preview.png' });
+    await p.click('#obCallback'); await sleep(150);
+    ok(/Preview mode/.test(await txt(p, '#obCbMsg')) && await vis(p, '#obStep2'), 'callback in preview says nothing was sent and stays on step 2');
+    ev = await events(p);
+    ok(!ev.includes('doma_lead_submitted') && !ev.includes('doma_callback_requested') && !ev.includes('doma_booking_confirmed'), 'no success events in preview');
+
+    // back keeps details
+    await p.click('#obEdit'); await sleep(200);
+    const kept = await p.evaluate(() => ['obName', 'obAgency', 'obEmail', 'obMobile', 'obCrm', 'obOther'].map(i => document.getElementById(i).value));
+    ok(kept.join('|') === 'Jordan Test|Example Realty|jordan@example.com|0412 345 678|Other|MyDesk', 'back to step 1 keeps every field: ' + kept.join('|'));
+    await p.click('#obContinue'); await sleep(300);
+    await p.click('#obPrevDone'); await sleep(900);
+    ok(await vis(p, '#obDone') && await vis(p, '#obDoneTag'), 'preview confirmation is labelled Preview');
+    await p.screenshot({ path: SHOTS + '/d4-done-preview.png' });
+    // close + reopen keeps details after reload
+    await p.keyboard.press('Escape'); await sleep(100);
+    await p.reload({ waitUntil: 'load' });
+    await p.click('.signup[data-cta="nav"]'); await sleep(300);
+    ok(await p.$eval('#obAgency', e => e.value) === 'Example Realty', 'details survive a reload (session)');
+    await p.keyboard.press('Escape');
+
+    // setup section + sections screenshots
+    await p.evaluate(() => document.getElementById('setup').scrollIntoView()); await sleep(1500);
+    await p.screenshot({ path: SHOTS + '/d5-setup.png' });
+    await p.evaluate(() => document.getElementById('faq').scrollIntoView()); await sleep(300);
+    await p.screenshot({ path: SHOTS + '/d6-faq.png' });
+    await p.evaluate(() => window.scrollTo(0, 0)); await sleep(300);
+    await p.screenshot({ path: SHOTS + '/d0-top.png' });
+    ok(p.errors.length === 0, 'no console errors (preview desktop) ' + p.errors.join('; '));
+  }
+
+  /* ===== 2. LIVE MODE with mocks: lead, Calendly booking, lookup ===== */
+  const LIVECFG = { LEAD_ENDPOINT: '/api/lead', CALLBACK_ENDPOINT: '/api/callback', CALENDLY_URL: 'https://calendly.com/doma-test/setup', BOOKING_LOOKUP_ENDPOINT: '/api/booking' };
+  {
+    const p = await newPage(browser, 1440, 900, LIVECFG);
+    await p.goto(BASE + '?utm_source=facebook&utm_medium=paid&utm_campaign=launch&fbclid=abc', { waitUntil: 'load' });
+    await p.click('.signup[data-cta="hero"]'); await sleep(300);
+    ok(!(await vis(p, '#obPreview')), 'live: no preview banner');
+    await fill(p, { '#obName': 'Casey Live', '#obAgency': 'North & Co', '#obEmail': 'casey@north.com.au', '#obMobile': '0400 111 222', '#obCrm': 'VaultRE' });
+    leadFailNext = true;
+    await p.click('#obContinue'); await sleep(600);
+    ok(await vis(p, '#obStep1') && /couldn't save/.test(await txt(p, '#obErr1')), 'server error shows message and stays on step 1');
+    ok(log.lead.length === 1, 'one request on failure');
+    // double click: only one request
+    await p.evaluate(() => { const b = document.getElementById('obContinue'); b.click(); b.click(); b.click(); });
+    await sleep(800);
+    ok(log.lead.length === 2, 'rapid triple click sends one lead (total ' + log.lead.length + ')');
+    const lead = log.lead[1].body;
+    ok(lead.type === 'lead' && lead.full_name === 'Casey Live' && lead.mobile_e164 === '+61400111222' && lead.crm === 'VaultRE', 'lead payload fields correct');
+    ok(lead.attribution.last_touch.utm_source === 'facebook' && lead.attribution.last_touch.fbclid === 'abc' && lead.attribution.first_touch.utm_campaign === 'launch', 'UTM and click ids captured');
+    ok(log.lead[1].key && log.lead[1].key === lead.request_id, 'Idempotency-Key header sent');
+    ok(await vis(p, '#obStep2'), 'live: step 2 after server confirms');
+    // back + continue with same details: no resend
+    await p.click('#obEdit'); await sleep(150); await p.click('#obContinue'); await sleep(400);
+    ok(log.lead.length === 2, 'same details again: no duplicate lead');
+    // change details: sends lead_update
+    await p.click('#obEdit'); await sleep(150); await fill(p, { '#obMobile': '0400 111 333' }); await p.click('#obContinue'); await sleep(600);
+    ok(log.lead.length === 3 && log.lead[2].body.type === 'lead_update' && log.lead[2].body.lead_id === 'L-123', 'changed details send lead_update with leadId');
+    // calendar
+    await p.waitForSelector('#obCal iframe', { timeout: 20000 }).catch(() => {});
+    const src = await p.$eval('#obCal iframe', f => f.src).catch(() => '');
+    ok(/calendly\.com\/doma-test\/setup/.test(src), 'Calendly iframe embedded');
+    const pf = await (p.frames().find(f => f.url().includes('calendly.com/doma-test'))).evaluate(() => window.__prefill).catch(() => null);
+    ok(pf && pf.name === 'Casey Live' && pf.email === 'casey@north.com.au' && pf.a1 === 'North & Co' && pf.a2 === '+61400111333' && pf.a3 === 'VaultRE', 'Calendly prefill: name, email, agency, mobile, CRM');
+    ok(!/undefined/.test(src), 'no undefined values in Calendly URL');
+    ok(/utm_source=facebook/.test(src) && /utm_campaign=launch/.test(src), 'UTMs passed to Calendly');
+    await sleep(800);
+    await p.screenshot({ path: SHOTS + '/d7-step2-live.png' });
+    let ev = await events(p);
+    ok(ev.includes('doma_calendar_view') && ev.filter(e => e === 'doma_lead_submitted').length === 2, 'calendar_view and lead_submitted tracked');
+    ok(!(await vis(p, '#obDone')), 'no confirmation before booking');
+    const frame = p.frames().find(f => f.url().includes('calendly.com/doma-test'));
+    await frame.click('#book'); await sleep(1200);
+    ok(await vis(p, '#obDone') && /You're on your way/.test(await txt(p, '#obTitle3')), 'confirmation after Calendly event_scheduled');
+    ok(/Friday 18 December/.test(await txt(p, '#obWhen')), 'appointment time from lookup: ' + await txt(p, '#obWhen'));
+    ok(log.lead.some(l => l.body.type === 'booking_confirmed' && /EV1/.test(l.body.calendly_event)), 'booking reported to lead endpoint');
+    ev = await events(p);
+    ok(ev.includes('doma_booking_confirmed'), 'booking_confirmed tracked');
+    await p.screenshot({ path: SHOTS + '/d8-done-live.png' });
+    await p.click('#obDone .btn'); await sleep(200);
+    ok(!(await p.$eval('#onboard', d => d.open)), 'Back to the page closes');
+    ev = await events(p);
+    ok(!ev.includes('doma_onboarding_abandoned'), 'no abandonment after booking');
+    const dl = await p.evaluate(() => JSON.stringify(window.dataLayer));
+    ok(!/casey|0400|North & Co/i.test(dl), 'analytics carry no personal details');
+    ok(p.errors.length === 0, 'no console errors (live desktop) ' + p.errors.join('; '));
+  }
+
+  /* ===== 3. Callback path, mobile ===== */
+  {
+    const p = await newPage(browser, 390, 844, LIVECFG);
+    await p.goto(BASE, { waitUntil: 'load' });
+    await p.screenshot({ path: SHOTS + '/m0-top.png' });
+    ok(!(await p.$eval('#mobileCta', e => e.classList.contains('show'))), 'sticky CTA hidden at top');
+    await p.evaluate(() => window.scrollTo(0, 1600)); await sleep(700);
+    ok(await p.$eval('#mobileCta', e => e.classList.contains('show')), 'sticky CTA shows after scrolling');
+    await p.screenshot({ path: SHOTS + '/m1-sticky.png' });
+    const over = await p.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+    ok(over <= 0, 'no horizontal overflow on mobile (' + over + 'px)');
+    await p.evaluate(() => document.getElementById('setup').scrollIntoView()); await sleep(1500);
+    await p.screenshot({ path: SHOTS + '/m2-setup.png' });
+    await p.evaluate(() => window.scrollTo(0, 1600)); await sleep(500);
+    await p.click('#mobileCta .signup'); await sleep(500);
+    await p.screenshot({ path: SHOTS + '/m3-step1.png' });
+    const box = await p.$eval('#onboard', d => { const r = d.getBoundingClientRect(); return [r.width, r.height]; });
+    ok(box[0] === 390, 'modal is full width on mobile ' + box);
+    await fill(p, { '#obName': 'Mo Bile', '#obAgency': 'Field RE', '#obEmail': 'mo@field.com.au', '#obMobile': '+61 412 000 999', '#obCrm': "I'm not sure" });
+    await p.click('#obContinue'); await sleep(900);
+    await p.screenshot({ path: SHOTS + '/m4-step2.png' });
+    await p.evaluate(() => document.getElementById('obCallback').scrollIntoView({ block: 'center' })); await sleep(200);
+    await p.screenshot({ path: SHOTS + '/m5-step2-side.png' });
+    callbackFailNext = true;
+    await p.click('#obCallback'); await sleep(600);
+    ok(/couldn't send/.test(await txt(p, '#obCbMsg')) && await vis(p, '#obStep2'), 'callback failure shows error, no confirmation');
+    await p.click('#obCallback'); await sleep(600);
+    ok(log.callback.length === 2 && log.callback[1].full_name === 'Mo Bile' && log.callback[1].type === 'callback', 'callback uses details already entered');
+    ok(await vis(p, '#obDone') && /call you/.test(await txt(p, '#obTitle3')), 'callback confirmation shown after success');
+    await p.screenshot({ path: SHOTS + '/m6-done-callback.png' });
+    const ev = await events(p);
+    ok(ev.includes('doma_callback_requested'), 'callback_requested tracked');
+    ok(p.errors.length === 0, 'no console errors (mobile) ' + p.errors.join('; '));
+  }
+
+  /* ===== 4. Calendly script fails to load ===== */
+  {
+    const p = await newPage(browser, 1280, 860, Object.assign({}, LIVECFG));
+    p.on('request', () => {});
+    await p.setRequestInterception(true);
+    p.removeAllListeners('request');
+    p.on('request', r => r.url().includes('assets.calendly.com') ? r.abort() : r.continue());
+    await p.goto(BASE, { waitUntil: 'load' });
+    await p.click('.signup[data-cta="nav"]'); await sleep(300);
+    await fill(p, { '#obName': 'Err Test', '#obAgency': 'A Agency', '#obEmail': 'e@a.com.au', '#obMobile': '0499 999 999', '#obCrm': 'Rex' });
+    await p.click('#obContinue'); await sleep(1500);
+    ok(/didn't load/.test(await txt(p, '#obCal')) && await vis(p, '#obCalRetry'), 'calendar load failure shows retry');
+  }
+
+  await browser.close(); server.close();
+  console.log(results.join('\n'));
+  console.log(failures ? `\n${failures} FAILED` : '\nALL PASSED');
+  process.exit(failures ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(2); });
