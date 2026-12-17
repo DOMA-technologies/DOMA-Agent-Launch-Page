@@ -1,0 +1,6 @@
+# Only the page itself is published. The tests and package files stay in the repo.
+README.md
+package.json
+package-lock.json
+tests
+node_modules
