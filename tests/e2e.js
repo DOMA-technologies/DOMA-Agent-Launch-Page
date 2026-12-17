@@ -11,7 +11,7 @@ let results = [], failures = 0;
 const ok = (cond, msg) => { results.push((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) failures++; };
 
 // ---- local server: page + mock endpoints ----
-const log = { lead: [], callback: [], lookup: 0, klaviyo: [], emails: [], answers: [] };
+const log = { lead: [], callback: [], lookup: 0, klaviyo: [], emails: [], answers: [], metaScript: 0, metaOther: [] };
 let leadFailNext = false, callbackFailNext = false;
 
 // Section 5 puts this repo's own api/lead.mjs behind /api/lead. The email it hands to Brevo is
@@ -66,10 +66,16 @@ parent.postMessage({event:'calendly.event_type_viewed',payload:{}},'*');
 document.getElementById('book').onclick=()=>parent.postMessage({event:'calendly.event_scheduled',payload:{event:{uri:'https://api.calendly.com/scheduled_events/EV1'},invitee:{uri:'https://api.calendly.com/scheduled_events/EV1/invitees/IN1'}}},'*');
 </script></body>`;
 
+// Meta's pixel script, stood in for: it records every fbq() call in window.__fb instead of sending
+// anything, so test runs never reach the real pixel.
+const FAKE_FBEVENTS = '(function(){var f=window.fbq;window.__fb=[];var rec=function(){window.__fb.push(JSON.parse(JSON.stringify(Array.prototype.slice.call(arguments))))};(f.queue||[]).forEach(function(a){rec.apply(null,a)});f.queue=[];f.callMethod=rec;})();';
+
 // The page adds each sign-up to a Klaviyo list itself. In tests that request is answered here, so
 // made-up people never reach the real list.
 function standIn(r) {
   const u = r.url();
+  if (u.startsWith('https://connect.facebook.net/')) { log.metaScript++; r.respond({ status: 200, contentType: 'application/javascript', body: FAKE_FBEVENTS }); return true; }
+  if (/^https:\/\/([a-z0-9-]+\.)*facebook\.(com|net)\//.test(u)) { log.metaOther.push(u.split('?')[0]); r.respond({ status: 204, body: '' }); return true; }
   if (u.startsWith('https://a.klaviyo.com/')) {
     if (r.method() === 'POST') { try { log.klaviyo.push(JSON.parse(r.postData())); } catch (e) { log.klaviyo.push({}); } }
     r.respond({ status: r.method() === 'OPTIONS' ? 204 : 202, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS' }, body: '' });
@@ -101,11 +107,14 @@ async function fill(p, vals) {
 const vis = (p, sel) => p.$eval(sel, el => !el.hidden && el.offsetParent !== null).catch(() => false);
 const txt = (p, sel) => p.$eval(sel, el => el.textContent.trim()).catch(() => '');
 const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event));
+const fb = p => p.evaluate(() => window.__fb || []);   // the fbq() calls the page made
+const fbCount = (calls, ev) => calls.filter(c => c[0] === 'track' && c[1] === ev).length;
+const PIXEL = '1703043641354021';
 
 (async () => {
   await new Promise(r => server.listen(0, r));
   const BASE = 'http://localhost:' + server.address().port + '/';
-  const browser = await puppeteer.launch({ executablePath: EDGE, headless: true, args: ['--no-first-run', '--host-resolver-rules=MAP a.klaviyo.com ~NOTFOUND'] }); // Klaviyo cannot be reached from the test browser at all
+  const browser = await puppeteer.launch({ executablePath: EDGE, headless: true, args: ['--no-first-run', '--host-resolver-rules=MAP a.klaviyo.com ~NOTFOUND, MAP facebook.com ~NOTFOUND, MAP *.facebook.com ~NOTFOUND, MAP *.facebook.net ~NOTFOUND'] }); // Klaviyo and Meta cannot be reached from the test browser at all
 
   /* ===== 1. PREVIEW MODE (the three required settings emptied), desktop ===== */
   const PREVIEWCFG = { LEAD_ENDPOINT: '', CALLBACK_ENDPOINT: '', CALENDLY_URL: '' };
@@ -157,6 +166,9 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     ok(/Preview mode/.test(await txt(p, '#obCbMsg')) && await vis(p, '#obStep2'), 'callback in preview says nothing was sent and stays on step 2');
     ev = await events(p);
     ok(!ev.includes('doma_lead_submitted') && !ev.includes('doma_callback_requested') && !ev.includes('doma_booking_confirmed'), 'no success events in preview');
+    const fb1 = await fb(p);
+    ok(fb1.some(c => c[0] === 'init' && c[1] === PIXEL) && fbCount(fb1, 'PageView') === 1, 'Meta pixel: starts with the doma.app pixel and counts the page view (answered by the test, not Meta)');
+    ok(fbCount(fb1, 'Lead') === 0 && fbCount(fb1, 'Schedule') === 0, 'Meta pixel: no Lead or Schedule in preview mode');
 
     // back keeps details
     await p.click('#obEdit'); await sleep(200);
@@ -197,6 +209,7 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     await p.click('#obContinue'); await sleep(600);
     ok(await vis(p, '#obStep1') && /couldn't save/.test(await txt(p, '#obErr1')), 'server error shows message and stays on step 1');
     ok(log.lead.length === 1, 'one request on failure');
+    ok(fbCount(await fb(p), 'Lead') === 0, 'Meta: no Lead when the sign-up could not be saved');
     // double click: only one request
     await p.evaluate(() => { const b = document.getElementById('obContinue'); b.click(); b.click(); b.click(); });
     await sleep(800);
@@ -206,12 +219,14 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     ok(lead.attribution.last_touch.utm_source === 'facebook' && lead.attribution.last_touch.fbclid === 'abc' && lead.attribution.first_touch.utm_campaign === 'launch', 'UTM and click ids captured');
     ok(log.lead[1].key && log.lead[1].key === lead.request_id, 'Idempotency-Key header sent');
     ok(await vis(p, '#obStep2'), 'live: step 2 after server confirms');
+    ok(fbCount(await fb(p), 'Lead') === 1, 'Meta: one Lead once the sign-up is saved');
     // back + continue with same details: no resend
     await p.click('#obEdit'); await sleep(150); await p.click('#obContinue'); await sleep(400);
     ok(log.lead.length === 2, 'same details again: no duplicate lead');
     // change details: sends lead_update
     await p.click('#obEdit'); await sleep(150); await fill(p, { '#obMobile': '0400 111 333' }); await p.click('#obContinue'); await sleep(600);
     ok(log.lead.length === 3 && log.lead[2].body.type === 'lead_update' && log.lead[2].body.lead_id === 'L-123', 'changed details send lead_update with leadId');
+    ok(fbCount(await fb(p), 'Lead') === 1, 'Meta: changed details are not a second Lead');
     // calendar
     await p.waitForSelector('#obCal iframe', { timeout: 20000 }).catch(() => {});
     const src = await p.$eval('#obCal iframe', f => f.src).catch(() => '');
@@ -232,6 +247,10 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     ok(log.lead.some(l => l.body.type === 'booking_confirmed' && /EV1/.test(l.body.calendly_event)), 'booking reported to lead endpoint');
     ev = await events(p);
     ok(ev.includes('doma_booking_confirmed'), 'booking_confirmed tracked');
+    const fb2 = await fb(p), conv = fb2.filter(c => c[1] === 'Lead' || c[1] === 'Schedule');
+    ok(fbCount(fb2, 'Lead') === 1 && fbCount(fb2, 'Schedule') === 1, 'Meta: the booking is one Schedule');
+    ok(conv.every(c => c[2].content_name === 'DOMA Complimentary Portal Setup' && /^[0-9a-f-]{36}$/.test((c[3] || {}).eventID || '')) && conv[0][3].eventID !== conv[1][3].eventID, 'Meta: Lead and Schedule each carry their own event id');
+    ok(!/casey|0400|North|VaultRE/i.test(JSON.stringify(fb2)), 'Meta: no names, emails, phone numbers or CRM sent to the pixel');
     await p.screenshot({ path: SHOTS + '/d8-done-live.png' });
     await p.click('#obDone .btn'); await sleep(200);
     ok(!(await p.$eval('#onboard', d => d.open)), 'Back to the page closes');
@@ -274,6 +293,8 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     await p.screenshot({ path: SHOTS + '/m6-done-callback.png' });
     const ev = await events(p);
     ok(ev.includes('doma_callback_requested'), 'callback_requested tracked');
+    const fb3 = await fb(p);
+    ok(fbCount(fb3, 'Lead') === 1 && fbCount(fb3, 'Schedule') === 0, 'Meta: a sign-up then a callback is one Lead and no Schedule');
     ok(p.errors.length === 0, 'no console errors (mobile) ' + p.errors.join('; '));
   }
 
@@ -323,6 +344,9 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     ok(/confirmation email/.test(await txt(p, '#obWhen')), 'as shipped: with no lookup route the confirmation points to the confirmation email for the time');
     ok(log.emails.length === 2 && log.emails[1].subject === 'Setup booked: Sam Shipped (Harbour & Co)', 'as shipped: a booking emails the team: ' + (log.emails[1] || {}).subject);
     ok(log.answers.map(a => a.type + ' ' + a.status).join(', ') === 'lead 200, booking_confirmed 200', 'as shipped: the function answered: ' + log.answers.map(a => a.type + ' ' + a.status).join(', '));
+    ok((shipped.match(new RegExp(PIXEL, 'g')) || []).length === 2, 'as shipped: the doma.app pixel is in the page (script and no-script fallback)');
+    const fb5 = (await fb(p)).map(c => c[0] + ' ' + c[1]).join(', ');
+    ok(fb5 === 'init ' + PIXEL + ', track PageView, track Lead, track Schedule', 'as shipped: Meta gets the page view, then a Lead, then a Schedule: ' + fb5);
     ok(p.errors.length === 0, 'no console errors (as shipped, booking) ' + p.errors.join('; '));
 
     // 5b. the email service is down: a sign-up still gets through, a callback is not falsely confirmed
@@ -347,6 +371,7 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
   }
 
   ok(log.klaviyo.length === 7, 'every sign-up in this run was answered by the test, none went to Klaviyo: ' + log.klaviyo.length);
+  ok(log.metaScript >= 6 && log.metaOther.length === 0, 'Meta\'s script was answered by the test on every page load (' + log.metaScript + '), and nothing was sent to Meta: ' + log.metaOther.join(' '));
 
   await browser.close(); server.close();
   console.log(results.join('\n'));

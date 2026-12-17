@@ -22,6 +22,7 @@ Set `window.DOMA_CONFIG` in the first `<script>` block near the end of `index.ht
 | `BOOKING_LOOKUP_ENDPOINT` | Optional GET route that looks the booking up with the Calendly API, so the confirmation can show the date and time. Called with `?event=<uri>&invitee=<uri>`. Return `{ start_time, end_time, timezone }`. Without it, the confirmation points to the confirmation email for the time. | No |
 | `ANALYTICS_ENDPOINT` | Optional. Each event is also sent here with `navigator.sendBeacon`. | No |
 | `EVENTS` | Event names, so you can rename them to match your reporting. | No |
+| `META_EVENTS` | Which events also count as Meta pixel conversions. The default is `{ lead_submitted: 'Lead', booking_confirmed: 'Schedule' }`. Set it to `{}` to stop. | No |
 
 Any required value left empty puts the page in **preview mode**. The pop-up then shows a yellow "Preview mode" notice, and nothing is sent or booked. In preview mode only, a link previews the confirmation screen, labelled "Preview".
 
@@ -42,6 +43,8 @@ It sends through Brevo and reads these settings from the Vercel project (Setting
 The pop-up waits for the lead endpoint before it shows the calendar, so email trouble never holds up a sign-up: once the details pass the checks, the function answers 200 whether or not the email went, and logs a failure. A callback request is answered 200 only when the email was sent. Otherwise the pop-up says it couldn't send the request and suggests picking a time in the calendar.
 
 The page also adds each sign-up to a Klaviyo list itself (`joinKlaviyo` in `index.html`).
+
+The Meta pixel for doma.app is in `<head>` and counts every page view. A sign-up the lead endpoint has saved also counts as a `Lead`, and a Calendly booking as a `Schedule` (`META_EVENTS`). Each carries its own event id, so a server copy through Meta's Conversions API can be added later without Meta counting the pair twice. Changed details are not counted again, preview mode counts nothing, and no names, emails or phone numbers go to Meta.
 
 ### Keep secrets off the page
 
@@ -89,7 +92,7 @@ Events carry the CTA location, the step and the UTMs. They never carry names, em
 `npm install`, then `npm test`. It runs two things, and nothing in either leaves your machine:
 
 1. `tests/lead-api.mjs` tests `api/lead.mjs` with the call to Brevo replaced by a recorder.
-2. `tests/e2e.js` drives the page in a browser. It uses Microsoft Edge by default; set `BROWSER` to another Chromium-based browser's path to use that. It serves the page from a local server with stand-in endpoints and a stand-in Calendly page. Sign-ups to Klaviyo are answered by the test, so made-up people never reach the real list. Its last section runs the page exactly as shipped, with `api/lead.mjs` behind `/api/lead`.
+2. `tests/e2e.js` drives the page in a browser. It uses Microsoft Edge by default; set `BROWSER` to another Chromium-based browser's path to use that. It serves the page from a local server with stand-in endpoints and a stand-in Calendly page. Sign-ups to Klaviyo are answered by the test, so made-up people never reach the real list, and Meta's pixel script is replaced by one that only records, so test runs never reach the pixel. Its last section runs the page exactly as shipped, with `api/lead.mjs` behind `/api/lead`.
 
 The browser test checks the following on desktop and mobile:
 
@@ -97,6 +100,7 @@ The browser test checks the following on desktop and mobile:
 - duplicate prevention and error states
 - UTM capture and the Calendly prefill
 - the booking and callback confirmations, and the analytics events
+- the Meta pixel's page view, `Lead` and `Schedule`
 - the emails the team gets for a sign-up, a booking and a callback request
 
 Screenshots are saved to `tests/shots/`.
