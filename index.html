@@ -108,14 +108,15 @@ window.DOMA_CONFIG = Object.assign({
   // Step 1 lead capture. POST, JSON body (see buildPayload below). Must answer 2xx.
   // Optional JSON reply: { "leadId": "..." }, sent back with later requests.
   // Every request carries an Idempotency-Key header so the server can drop repeats.
-  LEAD_ENDPOINT: '',
+  // '/api/lead' is api/lead.mjs in this repo: it emails each sign-up, booking and callback request to the team.
+  LEAD_ENDPOINT: '/api/lead',
 
   // "Request a callback". POST, same JSON body with type "callback". Must answer 2xx.
-  CALLBACK_ENDPOINT: '',
+  CALLBACK_ENDPOINT: '/api/lead',
 
   // Calendly scheduling link for the "DOMA Complimentary Portal Setup" event type,
   // e.g. 'https://calendly.com/doma-team/complimentary-portal-setup'
-  CALENDLY_URL: '',
+  CALENDLY_URL: 'https://calendly.com/hello-geevee/30min',
 
   // Prefill Calendly's custom questions. a1 is the first question on the event's
   // booking form, a2 the second, and so on. Values: 'agency', 'mobile', 'crm'.

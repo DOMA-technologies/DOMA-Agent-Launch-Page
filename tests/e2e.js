@@ -1,5 +1,6 @@
 // End-to-end test of the V4 onboarding. node e2e.js <page.html> <shotsDir>
 const http = require('http'), fs = require('fs'), path = require('path');
+const { pathToFileURL } = require('url');
 const puppeteer = require('puppeteer-core');
 const [PAGE, SHOTS] = process.argv.slice(2);
 fs.mkdirSync(SHOTS, { recursive: true });
@@ -10,14 +11,34 @@ let results = [], failures = 0;
 const ok = (cond, msg) => { results.push((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) failures++; };
 
 // ---- local server: page + mock endpoints ----
-const log = { lead: [], callback: [], lookup: 0 };
+const log = { lead: [], callback: [], lookup: 0, klaviyo: [], emails: [], answers: [] };
 let leadFailNext = false, callbackFailNext = false;
+
+// Section 5 puts this repo's own api/lead.mjs behind /api/lead. The email it hands to Brevo is
+// recorded here and never sent.
+let realFunction = null, brevoFailNext = false;
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (String(url) !== 'https://api.brevo.com/v3/smtp/email') return realFetch(url, init);
+  if (brevoFailNext) { brevoFailNext = false; return new Response('{"code":"unauthorized","message":"stand-in failure"}', { status: 401, headers: { 'content-type': 'application/json' } }); }
+  log.emails.push(JSON.parse(init.body));
+  return new Response('{"messageId":"<test@stand-in>"}', { status: 201, headers: { 'content-type': 'application/json' } });
+};
+async function runFunction(req, body, res) {
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) if (!['connection', 'content-length'].includes(k)) headers.set(k, v);
+  const out = await realFunction.fetch(new Request('http://' + req.headers.host + req.url, { method: req.method, headers, body: req.method === 'POST' ? body : undefined }));
+  const sent = await out.text();
+  log.answers.push({ type: (JSON.parse(body || '{}')).type, status: out.status, body: sent });
+  res.writeHead(out.status, { 'Content-Type': 'application/json' }); res.end(sent);
+}
 const server = http.createServer((req, res) => {
   let body = '';
   req.on('data', c => body += c);
   req.on('end', () => {
     const u = req.url;
     if (u.startsWith('/api/lead')) {
+      if (realFunction) return runFunction(req, body, res).catch(e => { res.writeHead(500); res.end(String(e)); });
       log.lead.push({ body: JSON.parse(body), key: req.headers['idempotency-key'] });
       if (leadFailNext) { leadFailNext = false; res.writeHead(500); return res.end('fail'); }
       res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"leadId":"L-123"}');
@@ -45,20 +66,28 @@ parent.postMessage({event:'calendly.event_type_viewed',payload:{}},'*');
 document.getElementById('book').onclick=()=>parent.postMessage({event:'calendly.event_scheduled',payload:{event:{uri:'https://api.calendly.com/scheduled_events/EV1'},invitee:{uri:'https://api.calendly.com/scheduled_events/EV1/invitees/IN1'}}},'*');
 </script></body>`;
 
+// The page adds each sign-up to a Klaviyo list itself. In tests that request is answered here, so
+// made-up people never reach the real list.
+function standIn(r) {
+  const u = r.url();
+  if (u.startsWith('https://a.klaviyo.com/')) {
+    if (r.method() === 'POST') { try { log.klaviyo.push(JSON.parse(r.postData())); } catch (e) { log.klaviyo.push({}); } }
+    r.respond({ status: r.method() === 'OPTIONS' ? 204 : 202, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'POST, OPTIONS' }, body: '' });
+    return true;
+  }
+  if (u.startsWith('https://calendly.com/doma-test/') || u.startsWith('https://calendly.com/hello-geevee/')) { r.respond({ status: 200, contentType: 'text/html', body: FAKE_CAL }); return true; }
+  return false;
+}
 async function newPage(browser, w, hgt, config) {
   const ctx = await browser.createBrowserContext();
   const p = await ctx.newPage();
   await p.setViewport({ width: w, height: hgt, deviceScaleFactor: 1, isMobile: w < 600, hasTouch: w < 600 });
   p.errors = [];
   p.on('pageerror', e => p.errors.push(e.message));
-  p.on('console', m => { if (m.type() === 'error' && !/status of (500|503)/.test(m.text())) p.errors.push(m.text()); });
+  p.on('console', m => { if (m.type() === 'error' && !/status of (500|502|503)/.test(m.text())) p.errors.push(m.text()); });
   if (config) await p.evaluateOnNewDocument(c => { window.DOMA_CONFIG = c; }, config);
   await p.setRequestInterception(true);
-  p.on('request', r => {
-    const u = r.url();
-    if (u.startsWith('https://calendly.com/doma-test/')) return r.respond({ status: 200, contentType: 'text/html', body: FAKE_CAL });
-    r.continue();
-  });
+  p.on('request', r => { if (!standIn(r)) r.continue(); });
   return p;
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -76,11 +105,12 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
 (async () => {
   await new Promise(r => server.listen(0, r));
   const BASE = 'http://localhost:' + server.address().port + '/';
-  const browser = await puppeteer.launch({ executablePath: EDGE, headless: true, args: ['--no-first-run'] });
+  const browser = await puppeteer.launch({ executablePath: EDGE, headless: true, args: ['--no-first-run', '--host-resolver-rules=MAP a.klaviyo.com ~NOTFOUND'] }); // Klaviyo cannot be reached from the test browser at all
 
-  /* ===== 1. PREVIEW MODE (nothing configured), desktop ===== */
+  /* ===== 1. PREVIEW MODE (the three required settings emptied), desktop ===== */
+  const PREVIEWCFG = { LEAD_ENDPOINT: '', CALLBACK_ENDPOINT: '', CALENDLY_URL: '' };
   {
-    const p = await newPage(browser, 1440, 900);
+    const p = await newPage(browser, 1440, 900, PREVIEWCFG);
     await p.goto(BASE, { waitUntil: 'load' });
     const ctas = await p.$$eval('.signup', b => b.map(x => x.dataset.cta + ':' + x.textContent.trim()));
     ok(ctas.length === 6, 'six CTAs found: ' + ctas.join(' | '));
@@ -150,6 +180,8 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     await p.screenshot({ path: SHOTS + '/d6-faq.png' });
     await p.evaluate(() => window.scrollTo(0, 0)); await sleep(300);
     await p.screenshot({ path: SHOTS + '/d0-top.png' });
+    const kl = ((((log.klaviyo[0] || {}).data || {}).attributes || {}).profile || { data: { attributes: {} } }).data.attributes;
+    ok(log.klaviyo.length === 1 && kl.email === 'jordan@example.com' && log.klaviyo[0].data.relationships.list.data.id === 'Wf5KMF', 'sign-up added to the Klaviyo list once (answered by the test, not Klaviyo): ' + log.klaviyo.length);
     ok(p.errors.length === 0, 'no console errors (preview desktop) ' + p.errors.join('; '));
   }
 
@@ -251,13 +283,70 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     p.on('request', () => {});
     await p.setRequestInterception(true);
     p.removeAllListeners('request');
-    p.on('request', r => r.url().includes('assets.calendly.com') ? r.abort() : r.continue());
+    p.on('request', r => { if (r.url().includes('assets.calendly.com')) return r.abort(); if (!standIn(r)) r.continue(); });
     await p.goto(BASE, { waitUntil: 'load' });
     await p.click('.signup[data-cta="nav"]'); await sleep(300);
     await fill(p, { '#obName': 'Err Test', '#obAgency': 'A Agency', '#obEmail': 'e@a.com.au', '#obMobile': '0499 999 999', '#obCrm': 'Rex' });
     await p.click('#obContinue'); await sleep(1500);
     ok(/didn't load/.test(await txt(p, '#obCal')) && await vis(p, '#obCalRetry'), 'calendar load failure shows retry');
   }
+
+  /* ===== 5. The page as shipped (no settings passed in), with this repo's api/lead.mjs behind /api/lead ===== */
+  {
+    realFunction = (await import(pathToFileURL(path.join(__dirname, '..', 'api', 'lead.mjs')).href)).default;
+    process.env.BREVO_API_KEY = 'test-key-not-real';
+    delete process.env.LEAD_EMAIL_TO; delete process.env.LEAD_EMAIL_FROM;
+    const shipped = html.toString();
+    ok(/LEAD_ENDPOINT: '\/api\/lead'/.test(shipped) && /CALLBACK_ENDPOINT: '\/api\/lead'/.test(shipped) && /CALENDLY_URL: 'https:\/\/calendly\.com\/[^']+'/.test(shipped), 'as shipped: lead address, callback address and Calendly link are all set');
+
+    // 5a. sign up, then book
+    const p = await newPage(browser, 1440, 900);
+    await p.goto(BASE + '?utm_source=facebook&utm_medium=paid&utm_campaign=launch', { waitUntil: 'load' });
+    await p.click('.signup[data-cta="hero"]'); await sleep(300);
+    ok(!(await vis(p, '#obPreview')), 'as shipped: step 1 has no preview banner');
+    await fill(p, { '#obName': 'Sam Shipped', '#obAgency': 'Harbour & Co', '#obEmail': 'Sam@Harbour.com.au', '#obMobile': '0400 222 333', '#obCrm': 'Other', '#obOther': 'MyDesk' });
+    await p.click('#obContinue'); await sleep(900);
+    ok(await vis(p, '#obStep2') && !(await vis(p, '#obPreview')), 'as shipped: step 2 opens with no preview banner');
+    await p.waitForSelector('#obCal iframe', { timeout: 20000 }).catch(() => {});
+    const src = await p.$eval('#obCal iframe', f => f.src).catch(() => '');
+    ok(src.startsWith('https://calendly.com/hello-geevee/30min?'), 'as shipped: the calendar is the Calendly event: ' + src.slice(0, 50));
+    let pf = null; // Calendly's script hands the details over once the calendar has loaded
+    for (let i = 0; i < 30 && !pf; i++) { await sleep(150); const fr = p.frames().find(f => f.url().includes('calendly.com/hello-geevee')); pf = fr ? await fr.evaluate(() => window.__prefill).catch(() => null) : null; }
+    ok(pf && pf.name === 'Sam Shipped' && pf.email === 'Sam@Harbour.com.au' && pf.a1 === 'Harbour & Co', 'as shipped: Calendly gets the name, email and agency: ' + JSON.stringify(pf));
+    const m1 = log.emails[0] || { replyTo: {}, sender: {}, htmlContent: '' };
+    ok(log.emails.length === 1 && m1.subject === 'New DOMA sign-up: Sam Shipped (Harbour & Co)', 'as shipped: a sign-up emails the team: ' + m1.subject);
+    ok(JSON.stringify(m1.to) === '[{"email":"hello@geevee.app"}]' && m1.replyTo.email === 'sam@harbour.com.au' && m1.replyTo.name === 'Sam Shipped', 'as shipped: the email goes to the team, and a reply goes to the agent');
+    ok(['Sam Shipped', 'Harbour &amp; Co', 'sam@harbour.com.au', '0400 222 333', 'tel:+61400222333', 'Other: MyDesk', 'facebook / paid / launch', 'have not booked', 'Melbourne time'].every(t => m1.htmlContent.includes(t)), 'as shipped: the email carries the details, the CRM and where they came from');
+    const frame = p.frames().find(f => f.url().includes('calendly.com/hello-geevee'));
+    await frame.click('#book'); await sleep(1200);
+    ok(await vis(p, '#obDone') && /You're on your way/.test(await txt(p, '#obTitle3')), 'as shipped: confirmation after a Calendly booking');
+    ok(/confirmation email/.test(await txt(p, '#obWhen')), 'as shipped: with no lookup route the confirmation points to the confirmation email for the time');
+    ok(log.emails.length === 2 && log.emails[1].subject === 'Setup booked: Sam Shipped (Harbour & Co)', 'as shipped: a booking emails the team: ' + (log.emails[1] || {}).subject);
+    ok(log.answers.map(a => a.type + ' ' + a.status).join(', ') === 'lead 200, booking_confirmed 200', 'as shipped: the function answered: ' + log.answers.map(a => a.type + ' ' + a.status).join(', '));
+    ok(p.errors.length === 0, 'no console errors (as shipped, booking) ' + p.errors.join('; '));
+
+    // 5b. the email service is down: a sign-up still gets through, a callback is not falsely confirmed
+    log.answers.length = 0;
+    const q = await newPage(browser, 390, 844);
+    await q.goto(BASE, { waitUntil: 'load' });
+    await q.evaluate(() => window.scrollTo(0, 1600)); await sleep(700);
+    await q.click('#mobileCta .signup'); await sleep(500);
+    await fill(q, { '#obName': 'Cal Back', '#obAgency': 'Ridge RE', '#obEmail': 'cal@ridge.com.au', '#obMobile': '0400 444 555', '#obCrm': 'Rex' });
+    brevoFailNext = true;
+    await q.click('#obContinue'); await sleep(900);
+    ok(await vis(q, '#obStep2') && log.emails.length === 2, 'as shipped: a sign-up reaches the calendar even when the email could not be sent');
+    brevoFailNext = true;
+    await q.click('#obCallback'); await sleep(800);
+    ok(/couldn't send/.test(await txt(q, '#obCbMsg')) && await vis(q, '#obStep2') && log.emails.length === 2, 'as shipped: a callback is not confirmed when its email could not be sent');
+    await q.click('#obCallback'); await sleep(800);
+    ok(await vis(q, '#obDone') && /call you/.test(await txt(q, '#obTitle3')), 'as shipped: callback confirmed once its email is sent');
+    ok(log.emails.length === 3 && log.emails[2].subject === 'Callback requested: Cal Back (Ridge RE)' && log.emails[2].htmlContent.includes('tel:+61400444555'), 'as shipped: a callback request emails the team: ' + (log.emails[2] || {}).subject);
+    ok(log.answers.map(a => a.type + ' ' + a.status).join(', ') === 'lead 200, callback 502, callback 200', 'as shipped: the function answered: ' + log.answers.map(a => a.type + ' ' + a.status).join(', '));
+    ok(q.errors.length === 0, 'no console errors (as shipped, callback) ' + q.errors.join('; '));
+    realFunction = null;
+  }
+
+  ok(log.klaviyo.length === 7, 'every sign-up in this run was answered by the test, none went to Klaviyo: ' + log.klaviyo.length);
 
   await browser.close(); server.close();
   console.log(results.join('\n'));

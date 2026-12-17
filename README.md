@@ -25,6 +25,24 @@ Set `window.DOMA_CONFIG` in the first `<script>` block near the end of `index.ht
 
 Any required value left empty puts the page in **preview mode**. The pop-up then shows a yellow "Preview mode" notice, and nothing is sent or booked. In preview mode only, a link previews the confirmation screen, labelled "Preview".
 
+### What is set today
+
+`LEAD_ENDPOINT` and `CALLBACK_ENDPOINT` both point at `/api/lead`, which is `api/lead.mjs` in this repo. Vercel runs it as a server function next to the page. `CALENDLY_URL` is the team's Calendly event.
+
+`api/lead.mjs` emails the team once for each sign-up, changed details, booking and callback request. A reply to one of those emails goes to the agent. It stores nothing and never logs an agent's details. An agent who signed up and did not book is a "New DOMA sign-up" email with no "Setup booked" email after it.
+
+It sends through Brevo and reads these settings from the Vercel project (Settings, Environment Variables):
+
+| Variable | Purpose |
+|---|---|
+| `BREVO_API_KEY` | A Brevo API key. Without it no email is sent. |
+| `LEAD_EMAIL_TO` | Optional. Who gets the emails; several addresses separated by commas. |
+| `LEAD_EMAIL_FROM` | Optional. The address the emails come from. Brevo must accept it as a sender. |
+
+The pop-up waits for the lead endpoint before it shows the calendar, so email trouble never holds up a sign-up: once the details pass the checks, the function answers 200 whether or not the email went, and logs a failure. A callback request is answered 200 only when the email was sent. Otherwise the pop-up says it couldn't send the request and suggests picking a time in the calendar.
+
+The page also adds each sign-up to a Klaviyo list itself (`joinKlaviyo` in `index.html`).
+
 ### Keep secrets off the page
 
 The page holds no API keys and must not. The endpoints should be your own server routes, or a form service, that hold the keys and pass the data on to the CRM, Calendly, Slack and so on.
@@ -68,11 +86,17 @@ Events carry the CTA location, the step and the UTMs. They never carry names, em
 
 ## Tests
 
-`npm install`, then `npm test`. The test uses Microsoft Edge by default; set `BROWSER` to another Chromium-based browser's path to use that. It serves the page from a local server with stand-in endpoints and a stand-in Calendly page, and checks the following on desktop and mobile:
+`npm install`, then `npm test`. It runs two things, and nothing in either leaves your machine:
+
+1. `tests/lead-api.mjs` tests `api/lead.mjs` with the call to Brevo replaced by a recorder.
+2. `tests/e2e.js` drives the page in a browser. It uses Microsoft Edge by default; set `BROWSER` to another Chromium-based browser's path to use that. It serves the page from a local server with stand-in endpoints and a stand-in Calendly page. Sign-ups to Klaviyo are answered by the test, so made-up people never reach the real list. Its last section runs the page exactly as shipped, with `api/lead.mjs` behind `/api/lead`.
+
+The browser test checks the following on desktop and mobile:
 
 - every CTA, validation, and going back without losing details
 - duplicate prevention and error states
 - UTM capture and the Calendly prefill
 - the booking and callback confirmations, and the analytics events
+- the emails the team gets for a sign-up, a booking and a callback request
 
 Screenshots are saved to `tests/shots/`.
