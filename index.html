@@ -345,6 +345,18 @@ window.DOMA_CONFIG = Object.assign({
   $('#obEdit').addEventListener('click', function () { goStep(1); });
   $('#obP1Btn').addEventListener('click', function () { goStep(1); });
 
+  function joinKlaviyo(f) {
+    var parts = f.fullName.split(/\s+/);
+    var profile = { email: f.email, first_name: parts[0], last_name: parts.slice(1).join(' '), properties: { agency: f.agency, mobile: f.mobile, crm: crmLabel(f) } };
+    try {
+      fetch('https://a.klaviyo.com/client/subscriptions?company_id=VwV7Rd', {
+        method: 'POST', keepalive: true,
+        headers: { 'Content-Type': 'application/vnd.api+json', revision: '2024-10-15' },
+        body: JSON.stringify({ data: { type: 'subscription', attributes: { custom_source: 'DOMA Agent launch page', profile: { data: { type: 'profile', attributes: profile } } }, relationships: { list: { data: { type: 'list', id: 'Wf5KMF' } } } } })
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
   form.addEventListener('submit', function (e) {
     e.preventDefault();
     if (st.busy) return;
@@ -354,6 +366,7 @@ window.DOMA_CONFIG = Object.assign({
     if (form.elements.website.value) { goStep(2); return; }        // bot trap: nothing is sent
     var key = hash(JSON.stringify(f));
     if (S.submittedKey === key) { goStep(2); return; }             // same details already captured
+    if (S.klaviyoKey !== key) { S.klaviyoKey = key; persist(); joinKlaviyo(f); }
     if (!LIVE.lead) { goStep(2); return; }                         // preview: nothing sent
     st.busy = true; setBusy(btn, true, 'Saving your details');
     post(C.LEAD_ENDPOINT, buildPayload(S.submittedKey ? 'lead_update' : 'lead', f)).then(function (res) {
