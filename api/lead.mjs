@@ -29,7 +29,7 @@
 // emails only ever go to the team's own address, never to an address in the request.
 
 const TO = 'hello@doma.app';
-const FROM = 'notifications@collings.com.au';
+const FROM = 'notifications@doma.app';
 const FROM_NAME = 'DOMA';
 const APPOINTMENT = 'DOMA Complimentary Portal Setup';
 const MAX_BODY = 16384;
