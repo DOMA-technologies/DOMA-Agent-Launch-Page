@@ -64,7 +64,7 @@ r = await call();
 const s0 = r.sent[0] || { headers: {}, body: {} };
 ok('a sign-up sends one email and the page is told ok', r.status === 200 && r.text === '{"ok":true}' && r.sent.length === 1, r.text);
 ok('it goes to Brevo\'s send address by POST, with the key in the header and a time limit', s0.url === 'https://api.brevo.com/v3/smtp/email' && s0.method === 'POST' && s0.headers['api-key'] === KEY && s0.headers['content-type'] === 'application/json' && s0.headers.accept === 'application/json' && s0.hasTimeout && !s0.raw.includes(KEY), JSON.stringify(s0.headers).replace(KEY, '(key)'));
-ok('to hello@geevee.app, from the Collings notifications address', JSON.stringify(r.mail.to) === '[{"email":"hello@geevee.app"}]' && JSON.stringify(r.mail.sender) === '{"name":"DOMA","email":"notifications@collings.com.au"}', JSON.stringify([r.mail.to, r.mail.sender]));
+ok('to hello@doma.app, from the Collings notifications address', JSON.stringify(r.mail.to) === '[{"email":"hello@doma.app"}]' && JSON.stringify(r.mail.sender) === '{"name":"DOMA","email":"notifications@collings.com.au"}', JSON.stringify([r.mail.to, r.mail.sender]));
 ok('a reply goes to the agent', JSON.stringify(r.mail.replyTo) === '{"email":"test.person@example.com","name":"Test Person"}', JSON.stringify(r.mail.replyTo));
 ok('the subject names the person and the agency', r.mail.subject === 'New DOMA sign-up: Test Person (Test Agency)', r.mail.subject);
 ok('the email carries every detail from the form', ['Test Person', 'Test Agency', 'test.person@example.com', '0412 345 678', 'VaultRE', 'DOMA Complimentary Portal Setup'].every((t) => r.html.includes(t)), r.html);
@@ -99,15 +99,15 @@ for (const [what, attribution] of [['missing', undefined], ['not an object', 'x'
 
 // What a visitor types cannot change who gets the email or how it reads.
 r = await call({ body: { ...LEAD, to: 'attacker@example.com', LEAD_EMAIL_TO: 'attacker@example.com', sender: { email: 'x@evil.example' }, cc: 'attacker@example.com', appointment: 'Free money' } });
-ok('the request cannot choose who receives the email, who it is from, or the appointment name', JSON.stringify(r.mail.to) === '[{"email":"hello@geevee.app"}]' && r.mail.sender.email === 'notifications@collings.com.au' && !('cc' in r.mail) && !r.sent[0].raw.includes('attacker') && !r.html.includes('Free money'), JSON.stringify(r.mail.to));
+ok('the request cannot choose who receives the email, who it is from, or the appointment name', JSON.stringify(r.mail.to) === '[{"email":"hello@doma.app"}]' && r.mail.sender.email === 'notifications@collings.com.au' && !('cc' in r.mail) && !r.sent[0].raw.includes('attacker') && !r.html.includes('Free money'), JSON.stringify(r.mail.to));
 r = await call({ body: { ...LEAD, full_name: '<script>alert(1)</script> & "Co"', agency: '<b>Bold</b> Agency', crm: 'Other', crm_other: '<img src=x onerror=alert(1)>' } });
 ok('anything typed is shown as text, never as HTML', !/<script|<b>Bold|<img/i.test(r.html) && r.html.includes('&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;Co&quot;') && r.html.includes('&lt;img src=x onerror=alert(1)&gt;'), r.html);
 r = await call({ body: { ...LEAD, full_name: 'Evil\r\nBcc: x@evil.example', agency: 'Line\nTwo' } });
 ok('line breaks cannot get into the subject', !/[\r\n]/.test(r.mail.subject) && r.mail.subject === 'New DOMA sign-up: Evil Bcc: x@evil.example (Line Two)', JSON.stringify(r.mail.subject));
 
 // Settings.
-r = await call({ env: { BREVO_API_KEY: KEY, LEAD_EMAIL_TO: 'a@x.co, b@y.co , not-an-address', LEAD_EMAIL_FROM: 'hello@doma.app' } });
-ok('recipients and the from address can be changed by settings', JSON.stringify(r.mail.to) === '[{"email":"a@x.co"},{"email":"b@y.co"}]' && r.mail.sender.email === 'hello@doma.app', JSON.stringify([r.mail.to, r.mail.sender]));
+r = await call({ env: { BREVO_API_KEY: KEY, LEAD_EMAIL_TO: 'a@x.co, b@y.co , not-an-address', LEAD_EMAIL_FROM: 'setup@doma.app' } });
+ok('recipients and the from address can be changed by settings', JSON.stringify(r.mail.to) === '[{"email":"a@x.co"},{"email":"b@y.co"}]' && r.mail.sender.email === 'setup@doma.app', JSON.stringify([r.mail.to, r.mail.sender]));
 r = await call({ site: 'https://doma-agent-launch-page-git-some-branch-media-4593.vercel.app' });
 ok('the same rule accepts a preview address calling itself', r.status === 200 && r.sent.length === 1, r.text);
 r = await call({ site: 'https://www.doma.app' });

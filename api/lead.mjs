@@ -28,7 +28,7 @@
 // the four types, small bodies, checked values, and a cap on how many emails it will send. The
 // emails only ever go to the team's own address, never to an address in the request.
 
-const TO = 'hello@geevee.app';
+const TO = 'hello@doma.app';
 const FROM = 'notifications@collings.com.au';
 const FROM_NAME = 'DOMA';
 const APPOINTMENT = 'DOMA Complimentary Portal Setup';

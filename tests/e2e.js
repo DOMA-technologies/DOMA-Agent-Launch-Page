@@ -315,7 +315,7 @@ const events = p => p.evaluate(() => (window.dataLayer || []).map(e => e.event))
     ok(pf && pf.name === 'Sam Shipped' && pf.email === 'Sam@Harbour.com.au' && pf.a1 === 'Harbour & Co', 'as shipped: Calendly gets the name, email and agency: ' + JSON.stringify(pf));
     const m1 = log.emails[0] || { replyTo: {}, sender: {}, htmlContent: '' };
     ok(log.emails.length === 1 && m1.subject === 'New DOMA sign-up: Sam Shipped (Harbour & Co)', 'as shipped: a sign-up emails the team: ' + m1.subject);
-    ok(JSON.stringify(m1.to) === '[{"email":"hello@geevee.app"}]' && m1.replyTo.email === 'sam@harbour.com.au' && m1.replyTo.name === 'Sam Shipped', 'as shipped: the email goes to the team, and a reply goes to the agent');
+    ok(JSON.stringify(m1.to) === '[{"email":"hello@doma.app"}]' && m1.replyTo.email === 'sam@harbour.com.au' && m1.replyTo.name === 'Sam Shipped', 'as shipped: the email goes to the team, and a reply goes to the agent');
     ok(['Sam Shipped', 'Harbour &amp; Co', 'sam@harbour.com.au', '0400 222 333', 'tel:+61400222333', 'Other: MyDesk', 'facebook / paid / launch', 'have not booked', 'Melbourne time'].every(t => m1.htmlContent.includes(t)), 'as shipped: the email carries the details, the CRM and where they came from');
     const frame = p.frames().find(f => f.url().includes('calendly.com/hello-geevee'));
     await frame.click('#book'); await sleep(1200);
