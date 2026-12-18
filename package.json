@@ -3,7 +3,7 @@
   "private": true,
   "description": "DOMA for Agents launch page with onboarding and setup booking",
   "scripts": {
-    "test": "node tests/lead-api.mjs && node tests/e2e.js index.html tests/shots"
+    "test": "node tests/lead-api.mjs && node tests/conversion-api.mjs && node tests/e2e.js index.html tests/shots"
   },
   "devDependencies": {
     "puppeteer-core": "^23.0.0"

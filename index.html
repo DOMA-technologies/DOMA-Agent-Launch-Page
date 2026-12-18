@@ -154,9 +154,17 @@ window.DOMA_CONFIG = Object.assign({
 
   // Meta pixel (its base code is in <head>). These events are also counted as Meta
   // conversions: a saved sign-up as Lead, a Calendly booking as Schedule. Set to {} to stop.
-  // Each carries its own event id, so a server copy (Meta's Conversions API) can be added
-  // later without Meta counting the pair twice. Never carries names, emails or phone numbers.
+  // Each carries its own event id, which the server copy below shares, so Meta does not count
+  // the pair twice. The pixel never gets names, emails or phone numbers.
   META_EVENTS: { lead_submitted: 'Lead', booking_confirmed: 'Schedule' },
+
+  // Server copy of those conversions, for Meta's Conversions API. '/api/conversion' is
+  // api/conversion.mjs in this repo (it needs META_CAPI_TOKEN in the Vercel project). It counts
+  // agents whose browser blocks the pixel; Meta counts a browser and server pair with the same
+  // id once. '' switches it off. META_SERVER_CONTACT true also gives it the email, mobile and
+  // name, which it passes to Meta only as SHA-256 hashes.
+  META_SERVER_EVENTS: '/api/conversion',
+  META_SERVER_CONTACT: false,
 
   // Analytics event names. Rename to suit your reporting.
   EVENTS: {
@@ -226,9 +234,23 @@ window.DOMA_CONFIG = Object.assign({
   }
   function metaPixel(key, props) {
     var ev = C.META_EVENTS && C.META_EVENTS[key];
-    if (!ev || PREVIEW || typeof window.fbq !== 'function') return;
+    if (!ev || PREVIEW) return;
     if (key === 'lead_submitted' && props && props.update) return;   // changed details: the same agent, already counted
-    window.fbq('track', ev, { content_name: C.APPOINTMENT_NAME }, { eventID: uuid() });
+    var id = uuid(), content = C.APPOINTMENT_NAME;
+    try { if (typeof window.fbq === 'function') window.fbq('track', ev, { content_name: content }, { eventID: id }); } catch (e) {}
+    if (!C.META_SERVER_EVENTS) return;
+    var body = { event: ev, id: id, url: location.origin + location.pathname, content: content, fbp: cookie('_fbp'), fbc: cookie('_fbc') || adClick() };
+    if (C.META_SERVER_CONTACT) body.contact = { email: S.fields.email, mobile: S.fields.mobile, name: S.fields.fullName };
+    try {
+      fetch(C.META_SERVER_EVENTS, { method: 'POST', credentials: 'omit', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(function () {});
+    } catch (e) {}
+  }
+  function cookie(n) { try { return (document.cookie.match('(?:^|; )' + n + '=([^;]+)') || [])[1] || ''; } catch (e) { return ''; } }
+  // An ad click arrives as ?fbclid=...; in the form Meta asks for, for when the pixel is blocked
+  // and has not set its own _fbc cookie.
+  function adClick() {
+    var a = attribution.last_touch, t = Date.parse(a.at);
+    return a.fbclid && /^[\w.-]{1,500}$/.test(a.fbclid) && t ? 'fb.1.' + t + '.' + a.fbclid : '';
   }
 
   /* ---------- state ---------- */

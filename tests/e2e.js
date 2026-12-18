@@ -11,25 +11,32 @@ let results = [], failures = 0;
 const ok = (cond, msg) => { results.push((cond ? 'PASS ' : 'FAIL ') + msg); if (!cond) failures++; };
 
 // ---- local server: page + mock endpoints ----
-const log = { lead: [], callback: [], lookup: 0, klaviyo: [], emails: [], answers: [], metaScript: 0, metaOther: [] };
+const log = { lead: [], callback: [], lookup: 0, klaviyo: [], emails: [], answers: [], metaScript: 0, metaOther: [], conversion: [], toMeta: [], conversionAnswers: [] };
 let leadFailNext = false, callbackFailNext = false;
 
-// Section 5 puts this repo's own api/lead.mjs behind /api/lead. The email it hands to Brevo is
-// recorded here and never sent.
-let realFunction = null, brevoFailNext = false;
+// Section 5 puts this repo's own api/lead.mjs behind /api/lead and api/conversion.mjs behind
+// /api/conversion. The email they hand to Brevo and the events they hand to Meta are recorded
+// here and never sent.
+let realFunction = null, realConversion = null, brevoFailNext = false;
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (url, init) => {
+  if (String(url).startsWith('https://graph.facebook.com/')) {
+    const fields = {}; for (const [k, v] of init.body.entries()) fields[k] = String(v);
+    log.toMeta.push({ url: String(url), token: fields.access_token, events: JSON.parse(fields.data) });
+    return new Response('{"events_received":1,"fbtrace_id":"stand-in"}', { status: 200, headers: { 'content-type': 'application/json' } });
+  }
   if (String(url) !== 'https://api.brevo.com/v3/smtp/email') return realFetch(url, init);
   if (brevoFailNext) { brevoFailNext = false; return new Response('{"code":"unauthorized","message":"stand-in failure"}', { status: 401, headers: { 'content-type': 'application/json' } }); }
   log.emails.push(JSON.parse(init.body));
   return new Response('{"messageId":"<test@stand-in>"}', { status: 201, headers: { 'content-type': 'application/json' } });
 };
-async function runFunction(req, body, res) {
+async function runFunction(req, body, res, fn = realFunction, answers = log.answers) {
   const headers = new Headers();
   for (const [k, v] of Object.entries(req.headers)) if (!['connection', 'content-length'].includes(k)) headers.set(k, v);
-  const out = await realFunction.fetch(new Request('http://' + req.headers.host + req.url, { method: req.method, headers, body: req.method === 'POST' ? body : undefined }));
+  const out = await fn.fetch(new Request('http://' + req.headers.host + req.url, { method: req.method, headers, body: req.method === 'POST' ? body : undefined }));
   const sent = await out.text();
-  log.answers.push({ type: (JSON.parse(body || '{}')).type, status: out.status, body: sent });
+  const b = JSON.parse(body || '{}');
+  answers.push({ type: b.type || b.event, status: out.status, body: sent });
   res.writeHead(out.status, { 'Content-Type': 'application/json' }); res.end(sent);
 }
 const server = http.createServer((req, res) => {
@@ -42,6 +49,11 @@ const server = http.createServer((req, res) => {
       log.lead.push({ body: JSON.parse(body), key: req.headers['idempotency-key'] });
       if (leadFailNext) { leadFailNext = false; res.writeHead(500); return res.end('fail'); }
       res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"leadId":"L-123"}');
+    }
+    if (u.startsWith('/api/conversion')) {
+      if (realConversion) return runFunction(req, body, res, realConversion, log.conversionAnswers).catch(e => { res.writeHead(500); res.end(String(e)); });
+      log.conversion.push(Object.assign(JSON.parse(body), { _origin: req.headers.origin || '' }));
+      res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"ok":true}');
     }
     if (u.startsWith('/api/callback')) {
       log.callback.push(JSON.parse(body));
@@ -169,6 +181,7 @@ const PIXEL = '1703043641354021';
     const fb1 = await fb(p);
     ok(fb1.some(c => c[0] === 'init' && c[1] === PIXEL) && fbCount(fb1, 'PageView') === 1, 'Meta pixel: starts with the doma.app pixel and counts the page view (answered by the test, not Meta)');
     ok(fbCount(fb1, 'Lead') === 0 && fbCount(fb1, 'Schedule') === 0, 'Meta pixel: no Lead or Schedule in preview mode');
+    ok(log.conversion.length === 0, 'Meta server copy: nothing sent in preview mode');
 
     // back keeps details
     await p.click('#obEdit'); await sleep(200);
@@ -220,6 +233,7 @@ const PIXEL = '1703043641354021';
     ok(log.lead[1].key && log.lead[1].key === lead.request_id, 'Idempotency-Key header sent');
     ok(await vis(p, '#obStep2'), 'live: step 2 after server confirms');
     ok(fbCount(await fb(p), 'Lead') === 1, 'Meta: one Lead once the sign-up is saved');
+    ok(log.conversion.length === 1 && log.conversion[0].event === 'Lead', 'Meta server copy: one Lead posted to /api/conversion');
     // back + continue with same details: no resend
     await p.click('#obEdit'); await sleep(150); await p.click('#obContinue'); await sleep(400);
     ok(log.lead.length === 2, 'same details again: no duplicate lead');
@@ -251,6 +265,11 @@ const PIXEL = '1703043641354021';
     ok(fbCount(fb2, 'Lead') === 1 && fbCount(fb2, 'Schedule') === 1, 'Meta: the booking is one Schedule');
     ok(conv.every(c => c[2].content_name === 'DOMA Complimentary Portal Setup' && /^[0-9a-f-]{36}$/.test((c[3] || {}).eventID || '')) && conv[0][3].eventID !== conv[1][3].eventID, 'Meta: Lead and Schedule each carry their own event id');
     ok(!/casey|0400|North|VaultRE/i.test(JSON.stringify(fb2)), 'Meta: no names, emails, phone numbers or CRM sent to the pixel');
+    const cv = log.conversion.map(c => c.event + ' ' + c.id).join(', ');
+    ok(cv === conv.map(c => c[1] + ' ' + c[3].eventID).join(', '), 'Meta server copy: Lead and Schedule posted with the same ids as the pixel (Meta counts each pair once): ' + cv);
+    ok(log.conversion.every(c => c.url === BASE && c.content === 'DOMA Complimentary Portal Setup' && c._origin === BASE.slice(0, -1)), 'Meta server copy: page address, content name, and a same-site Origin');
+    ok(log.conversion.every(c => /^fb\.1\.\d{13}\.abc$/.test(c.fbc)), 'Meta server copy: the ad click (?fbclid=abc) goes as Meta\'s click id when the pixel has set none: ' + (log.conversion[0] || {}).fbc);
+    ok(log.conversion.every(c => !('contact' in c)) && !/casey|0400|North|VaultRE/i.test(JSON.stringify(log.conversion)), 'Meta server copy: no contact details (META_SERVER_CONTACT is off)');
     await p.screenshot({ path: SHOTS + '/d8-done-live.png' });
     await p.click('#obDone .btn'); await sleep(200);
     ok(!(await p.$eval('#onboard', d => d.open)), 'Back to the page closes');
@@ -264,6 +283,7 @@ const PIXEL = '1703043641354021';
   /* ===== 3. Callback path, mobile ===== */
   {
     const p = await newPage(browser, 390, 844, LIVECFG);
+    const convBefore = log.conversion.length;
     await p.goto(BASE, { waitUntil: 'load' });
     await p.screenshot({ path: SHOTS + '/m0-top.png' });
     ok(!(await p.$eval('#mobileCta', e => e.classList.contains('show'))), 'sticky CTA hidden at top');
@@ -295,6 +315,8 @@ const PIXEL = '1703043641354021';
     ok(ev.includes('doma_callback_requested'), 'callback_requested tracked');
     const fb3 = await fb(p);
     ok(fbCount(fb3, 'Lead') === 1 && fbCount(fb3, 'Schedule') === 0, 'Meta: a sign-up then a callback is one Lead and no Schedule');
+    const cv3 = log.conversion.slice(convBefore).map(c => c.event).join(',');
+    ok(cv3 === 'Lead' && !log.conversion[convBefore].fbc, 'Meta server copy: one Lead, and no click id without an ad click: ' + cv3);
     ok(p.errors.length === 0, 'no console errors (mobile) ' + p.errors.join('; '));
   }
 
@@ -315,7 +337,10 @@ const PIXEL = '1703043641354021';
   /* ===== 5. The page as shipped (no settings passed in), with this repo's api/lead.mjs behind /api/lead ===== */
   {
     realFunction = (await import(pathToFileURL(path.join(__dirname, '..', 'api', 'lead.mjs')).href)).default;
+    realConversion = (await import(pathToFileURL(path.join(__dirname, '..', 'api', 'conversion.mjs')).href)).default;
     process.env.BREVO_API_KEY = 'test-key-not-real';
+    process.env.META_CAPI_TOKEN = 'test-token-not-real';
+    for (const k of ['META_TEST_EVENT_CODE', 'META_PIXEL_ID', 'META_GRAPH_VERSION']) delete process.env[k];
     delete process.env.LEAD_EMAIL_TO; delete process.env.LEAD_EMAIL_FROM;
     const shipped = html.toString();
     ok(/LEAD_ENDPOINT: '\/api\/lead'/.test(shipped) && /CALLBACK_ENDPOINT: '\/api\/lead'/.test(shipped) && /CALENDLY_URL: 'https:\/\/calendly\.com\/[^']+'/.test(shipped), 'as shipped: lead address, callback address and Calendly link are all set');
@@ -345,8 +370,13 @@ const PIXEL = '1703043641354021';
     ok(log.emails.length === 2 && log.emails[1].subject === 'Setup booked: Sam Shipped (Harbour & Co)', 'as shipped: a booking emails the team: ' + (log.emails[1] || {}).subject);
     ok(log.answers.map(a => a.type + ' ' + a.status).join(', ') === 'lead 200, booking_confirmed 200', 'as shipped: the function answered: ' + log.answers.map(a => a.type + ' ' + a.status).join(', '));
     ok((shipped.match(new RegExp(PIXEL, 'g')) || []).length === 2, 'as shipped: the doma.app pixel is in the page (script and no-script fallback)');
-    const fb5 = (await fb(p)).map(c => c[0] + ' ' + c[1]).join(', ');
+    const fb5calls = await fb(p), fb5 = fb5calls.map(c => c[0] + ' ' + c[1]).join(', ');
     ok(fb5 === 'init ' + PIXEL + ', track PageView, track Lead, track Schedule', 'as shipped: Meta gets the page view, then a Lead, then a Schedule: ' + fb5);
+    await sleep(300);
+    const sv = log.toMeta.map(m => m.events.map(e => e.event_name + ' ' + e.event_id).join()).join(', ');
+    ok(sv === fb5calls.filter(c => c[1] === 'Lead' || c[1] === 'Schedule').map(c => c[1] + ' ' + c[3].eventID).join(', '), 'as shipped: api/conversion.mjs passes the Lead and the Schedule to Meta with the pixel\'s ids: ' + sv);
+    ok(log.toMeta.every(m => m.url === 'https://graph.facebook.com/v27.0/' + PIXEL + '/events' && m.token === 'test-token-not-real' && m.events[0].event_source_url === BASE && m.events[0].action_source === 'website'), 'as shipped: to the doma.app pixel, with the token from the Vercel setting, for this page');
+    ok(log.conversionAnswers.map(a => a.type + ' ' + a.status).join(', ') === 'Lead 200, Schedule 200', 'as shipped: the conversion function answered: ' + log.conversionAnswers.map(a => a.type + ' ' + a.status).join(', '));
     ok(p.errors.length === 0, 'no console errors (as shipped, booking) ' + p.errors.join('; '));
 
     // 5b. the email service is down: a sign-up still gets through, a callback is not falsely confirmed
@@ -367,7 +397,7 @@ const PIXEL = '1703043641354021';
     ok(log.emails.length === 3 && log.emails[2].subject === 'Callback requested: Cal Back (Ridge RE)' && log.emails[2].htmlContent.includes('tel:+61400444555'), 'as shipped: a callback request emails the team: ' + (log.emails[2] || {}).subject);
     ok(log.answers.map(a => a.type + ' ' + a.status).join(', ') === 'lead 200, callback 502, callback 200', 'as shipped: the function answered: ' + log.answers.map(a => a.type + ' ' + a.status).join(', '));
     ok(q.errors.length === 0, 'no console errors (as shipped, callback) ' + q.errors.join('; '));
-    realFunction = null;
+    realFunction = null; realConversion = null; delete process.env.META_CAPI_TOKEN;
   }
 
   ok(log.klaviyo.length === 7, 'every sign-up in this run was answered by the test, none went to Klaviyo: ' + log.klaviyo.length);
